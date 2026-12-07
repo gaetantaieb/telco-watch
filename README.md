@@ -26,6 +26,9 @@ private chat; admins approve who can use it and manage what is monitored.
   advisories, and those with neither a score nor a rating, are always sent.
 - **Personal settings**: minimum severity (`/severity`) and muted vendors
   (`/mute`).
+- **Weekly PDF report**, Fridays at 17:00 Paris time: the week's critical and
+  high alerts by vendor (top 10 each). `/weekly` sends it now, `/weekly off`
+  stops it.
 - **Access control**: a new user sends `/start`; admins get an Approve/Reject
   request. Groups are ignored.
 - **`/ask`**: questions in plain language about the stored alerts, answered by
@@ -52,6 +55,7 @@ Everyone (after approval):
 | `/ask <question>` | Ask about the stored alerts, e.g. `/ask anything actively exploited this week?` |
 | `/severity <critical\|high\|medium\|low>` | Minimum severity of your alerts (default high) |
 | `/mute <vendor>`, `/unmute <vendor>` | Stop or resume one vendor's alerts for you |
+| `/weekly`, `/weekly on\|off` | This week's PDF report now; get it every Friday or not |
 
 Admins (`ADMIN_USER_IDS`, plus users promoted with `/promote`):
 
@@ -82,6 +86,7 @@ feeds ────┘                         └─> Telegram: one private chat
 | `db.py` | Connection pools, schema init, seeding, state |
 | `schema.sql` | Tables, created or upgraded idempotently at every start |
 | `seed.yaml` | The telecom vendors, IT technologies and 3 vendor feeds; missing ones are added at every start |
+| `report.py` | The weekly PDF report (fpdf2), from plain data |
 | `llm.py` | `/ask` assistant and its three read-only tools |
 | `onboard.py` | `/addvendor` discovery, validation and source testing |
 | `tests/test_bot.py` | Unit tests; no network or database needed |

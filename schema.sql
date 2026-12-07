@@ -59,3 +59,6 @@ ALTER TABLE items ADD COLUMN IF NOT EXISTS rating TEXT;
 -- /promote: admins besides the permanent ones of ADMIN_USER_IDS.
 ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user'
     CHECK (role IN ('user', 'admin'));
+
+-- /weekly off: no weekly PDF report on Fridays (issue #31).
+ALTER TABLE users ADD COLUMN IF NOT EXISTS weekly BOOLEAN NOT NULL DEFAULT TRUE;

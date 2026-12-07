@@ -105,7 +105,7 @@ is missing.
 | `vendors` | name, `nvd_keyword`, optional `nvd_cpe`, enabled, added_at |
 | `sources` | vendor, type (`rss`, `json`, `html`), url, parsing config, enabled, approving admin (`added_by`), added_at |
 | `items` | key = sha256(vendor + advisory id), vendor, title, url, CVEs, CVSS, KEV flag, publication date as given by the source, vendor `rating` (when there is no CVSS), `published_at` (parsed from it, else the collection time), `updated_at` (the source's last change: NVD `lastModified`, RSS/Atom `updated`, JSON `updated` field), `seen_at` |
-| `users` | Telegram id, name, status (`pending`, `active`, `blocked`), role (`user`, `admin` after `/promote`), `min_cvss`, muted vendors, approving admin, added_at |
+| `users` | Telegram id, name, status (`pending`, `active`, `blocked`), role (`user`, `admin` after `/promote`), `min_cvss`, muted vendors, `weekly` (gets the weekly report, default true), approving admin, added_at |
 | `state` | `last_run`, `last_status`, `announced_version` (section 5.3) |
 
 Every item is stored whatever its score. An item is stored once: the same
@@ -186,6 +186,43 @@ a restart never repeats the notes, and a redeploy without a new entry sends
 nothing. Each environment has its own database, so each announces every version
 once. Notes longer than 4 lines are cut; a test also rejects them.
 
+### 5.4 Weekly report
+
+Every Friday at 17:00 Paris time (job queue, `run_daily`), every active user with
+`weekly` on gets a PDF, `telco-watch-weekly-<yyyy-mm-dd>.pdf`, covering the advisories
+published in the last 7 days. It is built without an LLM (`report.py`, fpdf2), in
+this order:
+
+1. **Cover band**: title and period.
+2. **This week**: a paragraph written from a fixed template: CVEs published and
+   their change on last week, critical CVEs and their change, KEV additions, the 3
+   vendors with the most critical alerts, and the month-to-date figures.
+3. **Key figures**: three tiles (CVEs, critical CVEs, KEV CVEs), each with this
+   week's figure, last week's and the month to date against the same days of last
+   month, and a table of the same figures with their changes (+x%, -x%, = or new).
+   - CVEs are distinct CVE ids in the advisories published in the period; critical
+     means KEV, CVSS ≥ 9 or a critical vendor rating; KEV means added to CISA KEV in
+     the period. Advisories without a CVE id are not counted.
+   - Month to date runs from the 1st at 00:00 Paris time; last month's figure covers
+     the same length from its 1st, ending at the 1st of this month at the latest.
+4. **Top alerts of the week**: the 5 most severe alerts of all vendors.
+5. **Critical and high alerts by vendor**: one row per vendor (criticals, of which
+   KEV, highs), by criticals, then KEV, then highs; then a section per vendor in the
+   same order with at most 10 alerts, criticals and KEV first, then by score and
+   date. Each alert has its badges (CRITICAL or HIGH, KEV), CVSS or "vendor rating",
+   CVEs, title (200 characters), publication date and a link to the advisory.
+6. **Every page** after the first has a header with the period, and every page a
+   footer with the generation time and "Page n/N".
+
+The same CVE list under one vendor (vendor advisory, NVD, KEV) is one alert, with
+the KEV flag and the best CVSS of its copies. The report is the same for everyone:
+`/severity` and `/mute` do not apply. A week without any advisory sends "No advisory
+published since …: no weekly report." instead of a PDF; a week without a high alert
+still gets the figures.
+
+The built-in PDF fonts cover Latin-1 only: "…", dashes and curly quotes are spelled
+out, other characters (e.g. Chinese) are shown as "?".
+
 ## 6. Users and access
 
 The bot only works in private chats; it ignores groups.
@@ -232,6 +269,7 @@ user's menu at once.
 | `/ask <question>` | Plain-language answer about the stored alerts (section 7.3). One question every 10 s per user, 500 characters max. |
 | `/severity <critical\|high\|medium\|low>` | Sets the user's threshold to 9.0, 7.0, 4.0 or 0. Without an argument, shows the current one. New users start at `MIN_CVSS`. |
 | `/mute <vendor>`, `/unmute <vendor>` | Adds or removes a known vendor (case-insensitive) from the user's mute list. Without an argument, lists muted vendors. |
+| `/weekly` | Sends the current weekly report (last 7 days) right away. `/weekly off` stops the Friday report for this user, `/weekly on` restarts it. |
 
 ### 7.2 Admins
 
@@ -294,7 +332,7 @@ From the original design ([specs.pdf](specs.pdf)):
 | EPSS (F5) | Add the exploitation probability to each CVE | Not collected |
 | Watch-list (F6) | `/watch`, `/unwatch`, "IN OUR NETWORK" tag | Not built; `/mute` is the only per-vendor filter |
 | Daily digest (F7) | Medium and Low grouped in an 08:00 digest, `/digest` | No digest; `/severity` decides what is sent immediately, and `/latest all` gives a summary on demand |
-| Source health (F10) | Warn after 3 failed cycles in a row | Admins are told after every failing cycle |
+| Source health (F10) | Warn after 3 failed cycles in a row | Built: admins are warned after 3 failed cycles in a row, and told when the source works again (section 3.1) |
 | Alert format (1.4) | Advisory id, affected products, vendor rating (Cisco SIR, Juniper severity) | The vendor rating is read when there is no CVSS (section 3.2); advisory id and affected products are not extracted |
 | Regional sources | CERT-FR, CISA advisories, ENISA EUVD | Not collected |
 | Cisco openVuln API | OAuth2 JSON source with SIR | Cisco is collected through its public RSS feed |
