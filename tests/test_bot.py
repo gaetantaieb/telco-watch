@@ -1704,7 +1704,7 @@ def week(monkeypatch, rows):
     return seen
 
 
-def test_weekly_items_keep_high_and_above_once_per_cve(monkeypatch):
+def test_weekly_items_keep_high_and_above_once_per_cve():
     rows = [
         week_row(id="sa", cvss=10.0, cves=["CVE-2026-1"]),
         week_row(id="KEV-CVE-2026-1", kev=True, cves=["CVE-2026-1"]),
@@ -1714,10 +1714,7 @@ def test_weekly_items_keep_high_and_above_once_per_cve(monkeypatch):
         week_row(id="unscored"),
         week_row(id="other", vendor="Nokia", cvss=9.8, cves=["CVE-2026-1"]),
     ]
-    seen = week(monkeypatch, rows)
-    since = NOW - timedelta(days=7)
-    out = {(r["vendor"], r["key"]): r for r in bot.weekly_items(since)}
-    assert seen == [(since,)]  # published in the period, from SQL
+    out = {(r["vendor"], r["key"]): r for r in bot.weekly_items(rows)}
     # The KEV entry and the advisory for CVE-2026-1 are one line, with both facts.
     merged = out[("Cisco", "KEV-CVE-2026-1")]
     assert merged["kev"] and merged["cvss"] == 10.0
@@ -1729,37 +1726,82 @@ def test_weekly_items_keep_high_and_above_once_per_cve(monkeypatch):
     }
 
 
-def test_weekly_report_summary_order_and_top_ten(monkeypatch):
-    rows = [week_row(id=f"h{i}", cvss=7.0 + i / 10) for i in range(12)]
+def test_report_periods_compare_with_last_week_and_the_same_days_last_month():
+    p = bot.report_periods(NOW)  # Friday 4 December, 17:00 Paris
+    paris = [tuple(bot.when(d) for d in p[k]) for k in p]
+    assert paris == [
+        ("27-11-2026 17:00 CET", "04-12-2026 17:00 CET"),
+        ("20-11-2026 17:00 CET", "27-11-2026 17:00 CET"),
+        ("01-12-2026 00:00 CET", "04-12-2026 17:00 CET"),
+        ("01-11-2026 00:00 CET", "04-11-2026 17:00 CET"),
+    ]
+    # On 31 March, the same days of February stop at the end of February.
+    march = bot.report_periods(datetime(2027, 3, 31, 10, 0, tzinfo=UTC))
+    assert bot.when(march["last month"][1]) == "01-03-2027 00:00 CET"
+
+
+def test_cve_figures_count_distinct_cves_by_level():
+    start, end = NOW - timedelta(days=7), NOW
+    rows = [
+        week_row(id="a", cvss=9.8, cves=["CVE-1", "CVE-2"]),
+        week_row(id="b", kev=True, cves=["CVE-1"]),  # the same CVE again
+        week_row(id="c", cvss=5.0, cves=["CVE-3"]),
+        week_row(id="d", cvss=9.8, cves=["CVE-4"], published_at=end),  # after the end
+        week_row(id="e", cvss=9.8, cves=["CVE-5"], published_at=start - timedelta(1)),
+    ]
+    assert bot.cve_figures(rows, start, end) == (3, 2, 1)
+
+
+def test_weekly_report_figures_summary_and_top_ten(monkeypatch):
+    rows = [
+        week_row(id=f"h{i}", cvss=7.0 + i / 10, cves=[f"CVE-H{i}"]) for i in range(12)
+    ]
     rows += [
         week_row(id="k", kev=True, cves=["CVE-2026-9"]),
-        week_row(id="m1", vendor="Microsoft", cvss=9.8),
-        week_row(id="m2", vendor="Microsoft", cvss=9.1),
+        week_row(id="m1", vendor="Microsoft", cvss=9.8, cves=["CVE-M1"]),
+        week_row(id="m2", vendor="Microsoft", cvss=9.1, cves=["CVE-M2"]),
         week_row(id="n", vendor="Nokia", cvss=8.0),
+        # last week and earlier this month: only in the figures
+        week_row(
+            id="lw", cvss=9.9, cves=["CVE-LW"], published_at=NOW - timedelta(days=9)
+        ),
+        week_row(
+            id="lm", cvss=9.9, cves=["CVE-LM"], published_at=NOW - timedelta(days=31)
+        ),
     ]
-    week(monkeypatch, rows)
+    seen = week(monkeypatch, rows)
     captured = {}
 
-    def fake_pdf(title, period, summary, sections):
-        captured.update(period=period, summary=summary, sections=sections)
+    def fake_pdf(data):
+        captured.update(data)
         return b"%PDF"
 
     monkeypatch.setattr(bot.report, "pdf", fake_pdf)
     name, data = bot.weekly_report(NOW - timedelta(days=7), NOW)
     assert name == "telco-watch-weekly-2026-12-04.pdf" and data == b"%PDF"
+    assert seen == [(bot.report_periods(NOW)["last month"][0],)]  # one query
     assert captured["period"] == "27-11-2026 17:00 CET - 04-12-2026 17:00 CET"
+    # (this week, last week, month to date, same days last month)
+    assert captured["figures"] == [
+        ("CVEs", 15, 1, 15, 1),
+        ("Critical CVEs", 3, 1, 3, 1),
+        ("KEV CVEs", 1, 0, 1, 0),
+    ]
     # Most criticals first, then KEV, then highs.
     assert captured["summary"] == [
         ("Microsoft", 2, 0, 0),
         ("Cisco", 1, 1, 12),
         ("Nokia", 0, 0, 1),
     ]
+    top = captured["top"]
+    assert [v for v, _ in top] == ["Cisco", "Microsoft", "Microsoft", "Cisco", "Cisco"]
+    assert top[0][1]["kev"] and top[1][1]["score"] == "CVSS 9.8"
     vendors = [v for v, _ in captured["sections"]]
     assert vendors == ["Microsoft", "Cisco", "Nokia"]
     cisco = captured["sections"][1][1]
     assert len(cisco) == 10  # at most 10 alerts per vendor
-    assert cisco[0]["label"] == "CRITICAL · KEV" and cisco[0]["critical"]
-    assert cisco[1]["label"] == "HIGH · CVSS 8.1"  # then the highest scores
+    assert cisco[0]["critical"] and cisco[0]["kev"]
+    assert not cisco[1]["critical"] and cisco[1]["score"] == "CVSS 8.1"
 
 
 def test_weekly_report_is_a_pdf_even_with_non_latin_text(monkeypatch):
@@ -1772,14 +1814,46 @@ def test_weekly_report_is_a_pdf_even_with_non_latin_text(monkeypatch):
     assert bot.report.latin("a — b… 中") == "a - b... ?"
 
 
-def test_an_empty_week_sends_a_short_message(monkeypatch):
-    week(monkeypatch, [week_row(id="m", cvss=4.0)])
+def test_report_intro_and_changes_are_written_from_the_figures():
+    data = {
+        "period": "27-11-2026 17:00 CET - 04-12-2026 17:00 CET",
+        "figures": [
+            ("CVEs", 142, 168, 205, 124),
+            ("Critical CVEs", 22, 17, 27, 12),
+            ("KEV CVEs", 3, 3, 3, 2),
+        ],
+        "summary": [("Cisco", 4, 1, 2), ("Nokia", 1, 0, 0), ("ZTE", 0, 0, 3)],
+    }
+    assert bot.report.intro(data) == (
+        "From 27-11-2026 17:00 CET to 04-12-2026 17:00 CET, the monitored vendors "
+        "published 142 CVEs, down 15% on last week (168). 22 were critical, up 29% on "
+        "last week (17), and 3 were added to CISA's catalogue of actively exploited "
+        "vulnerabilities (KEV). Most critical alerts: Cisco (4), Nokia (1). Month to "
+        "date: 205 CVEs, 27 critical and 3 KEV, against 124, 12 and 2 over the same "
+        "days last month."
+    )
+    assert [bot.report.change(*x) for x in ((22, 17), (3, 3), (1, 0), (0, 0))] == [
+        "+29%",
+        "=",
+        "new",
+        "=",
+    ]
+
+
+def test_a_week_without_advisories_sends_a_short_message(monkeypatch):
+    week(monkeypatch, [week_row(id="old", cvss=9.8, published_at=NOW - timedelta(9))])
     assert bot.weekly_report(NOW - timedelta(days=7), NOW) is None
     fake_bot = FakeBot()
     run(bot.send_report(fake_bot, 1, None, NOW - timedelta(days=7)))
     assert fake_bot.sent == [
-        (1, "No critical or high alert since 27-11-2026 17:00 CET.")
+        (1, "No advisory published since 27-11-2026 17:00 CET: no weekly report.")
     ]
+
+
+def test_a_week_without_high_alerts_still_gets_its_figures(monkeypatch):
+    week(monkeypatch, [week_row(id="m", cvss=5.0, cves=["CVE-1"])])
+    _, data = bot.weekly_report(NOW - timedelta(days=7), NOW)
+    assert data.startswith(b"%PDF")
 
 
 def test_weekly_job_skips_users_who_opted_out(monkeypatch):

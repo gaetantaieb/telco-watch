@@ -189,20 +189,36 @@ once. Notes longer than 4 lines are cut; a test also rejects them.
 ### 5.4 Weekly report
 
 Every Friday at 17:00 Paris time (job queue, `run_daily`), every active user with
-`weekly` on gets a PDF, `telco-watch-weekly-<yyyy-mm-dd>.pdf`, covering the alerts
-published in the last 7 days. It is built without an LLM (`report.py`, fpdf2):
+`weekly` on gets a PDF, `telco-watch-weekly-<yyyy-mm-dd>.pdf`, covering the advisories
+published in the last 7 days. It is built without an LLM (`report.py`, fpdf2), in
+this order:
 
-- **Selection**: KEV, critical (score ≥ 9, CVSS or vendor rating) and high (≥ 7).
-  The same CVE list under one vendor (vendor advisory, NVD, KEV) counts once,
-  with the KEV flag and the best CVSS of its copies.
-- **Page 1**: the period, and one row per vendor: criticals (KEV included), of
-  which KEV, and highs; by criticals, then KEV, then highs.
-- **Then, per vendor in the same order**: at most 10 alerts, criticals and KEV
-  first, then by score and date: badge, CVSS or "vendor rating", CVEs, title
-  (200 characters), publication date and clickable link.
-- The report is the same for everyone: `/severity` and `/mute` do not apply.
-- With nothing at high or above, users get "No critical or high alert since …"
-  instead of a PDF.
+1. **Cover band**: title and period.
+2. **This week**: a paragraph written from a fixed template: CVEs published and
+   their change on last week, critical CVEs and their change, KEV additions, the 3
+   vendors with the most critical alerts, and the month-to-date figures.
+3. **Key figures**: three tiles (CVEs, critical CVEs, KEV CVEs), each with this
+   week's figure, last week's and the month to date against the same days of last
+   month, and a table of the same figures with their changes (+x%, -x%, = or new).
+   - CVEs are distinct CVE ids in the advisories published in the period; critical
+     means KEV, CVSS ≥ 9 or a critical vendor rating; KEV means added to CISA KEV in
+     the period. Advisories without a CVE id are not counted.
+   - Month to date runs from the 1st at 00:00 Paris time; last month's figure covers
+     the same length from its 1st, ending at the 1st of this month at the latest.
+4. **Top alerts of the week**: the 5 most severe alerts of all vendors.
+5. **Critical and high alerts by vendor**: one row per vendor (criticals, of which
+   KEV, highs), by criticals, then KEV, then highs; then a section per vendor in the
+   same order with at most 10 alerts, criticals and KEV first, then by score and
+   date. Each alert has its badges (CRITICAL or HIGH, KEV), CVSS or "vendor rating",
+   CVEs, title (200 characters), publication date and a link to the advisory.
+6. **Every page** after the first has a header with the period, and every page a
+   footer with the generation time and "Page n/N".
+
+The same CVE list under one vendor (vendor advisory, NVD, KEV) is one alert, with
+the KEV flag and the best CVSS of its copies. The report is the same for everyone:
+`/severity` and `/mute` do not apply. A week without any advisory sends "No advisory
+published since …: no weekly report." instead of a PDF; a week without a high alert
+still gets the figures.
 
 The built-in PDF fonts cover Latin-1 only: "…", dashes and curly quotes are spelled
 out, other characters (e.g. Chinese) are shown as "?".

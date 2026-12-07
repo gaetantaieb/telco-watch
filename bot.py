@@ -436,9 +436,11 @@ def critical(it):
     return it["kev"] or (level(it) or 0) >= LEVELS["critical"]
 
 
-def weekly_items(since):
-    """High and above published since `since`; a CVE reported by several sources once."""
-    rows = db.q("SELECT * FROM items WHERE published_at >= %s", (since,))
+WEEKLY_HEADLINES = 5  # top alerts of the week, all vendors
+
+
+def weekly_items(rows):
+    """High and above among rows; a CVE reported by several sources once per vendor."""
     kept = {}
     for r in rows:
         if not r["kev"] and (level(r) or 0) < LEVELS["high"]:
@@ -454,54 +456,104 @@ def weekly_items(since):
     return list(kept.values())
 
 
-def report_label(it):
-    name = "CRITICAL" if critical(it) else "HIGH"
-    return name + (" · KEV" if it["kev"] else "") + score_text(it)
+def cve_figures(rows, start, end):
+    """Distinct CVEs published in [start, end): all, critical (KEV included), KEV."""
+    cves, crit, kev = set(), set(), set()
+    for r in rows:
+        if start <= r["published_at"] < end:
+            cves.update(r["cves"])
+            if critical(r):
+                crit.update(r["cves"])
+            if r["kev"]:
+                kev.update(r["cves"])
+    return len(cves), len(crit), len(kev)
+
+
+def month_start(dt):
+    """Midnight on the 1st of dt's month, in Paris time."""
+    local = dt.astimezone(PARIS)
+    return local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def report_periods(until):
+    """This week, last week, month to date and the same days of last month."""
+    week = until - timedelta(days=7)
+    mtd = month_start(until)
+    prev_month = month_start(mtd - timedelta(days=1))
+    same_days = min(prev_month + (until - mtd), mtd)
+    return {
+        "week": (week, until),
+        "last week": (week - timedelta(days=7), week),
+        "month": (mtd, until),
+        "last month": (prev_month, same_days),
+    }
+
+
+def report_alert(r):
+    return {
+        "critical": critical(r),
+        "kev": r["kev"],
+        "score": score_text(r).removeprefix(" · "),
+        "cves": ", ".join(r["cves"]),
+        "title": col.short_title(r["title"], 200),
+        "published": when(r["published"] or r["published_at"]),
+        "url": r["url"],
+    }
+
+
+def alert_rank(r):
+    return (
+        not critical(r),
+        not r["kev"],
+        -(level(r) or 0),
+        -r["published_at"].timestamp(),
+    )
 
 
 def weekly_report(since, until):
-    """The week's report as (file name, PDF bytes), or None when nothing reached high."""
-    by_vendor = {}
-    for it in weekly_items(since):
-        by_vendor.setdefault(it["vendor"], []).append(it)
-    if not by_vendor:
+    """The week's report as (file name, PDF bytes), or None when nothing was published."""
+    periods = report_periods(until)
+    start = min(p[0] for p in periods.values())
+    rows = db.q("SELECT * FROM items WHERE published_at >= %s", (start,))
+    week = [r for r in rows if since <= r["published_at"] < until]
+    if not week:
         return None
-    summary, sections = [], []
+    figures = [
+        (name, *(cve_figures(rows, *periods[p])[i] for p in periods))
+        for i, name in enumerate(("CVEs", "Critical CVEs", "KEV CVEs"))
+    ]
+    alerts = sorted(weekly_items(week), key=alert_rank)
+    by_vendor = {}
+    for it in alerts:
+        by_vendor.setdefault(it["vendor"], []).append(it)
+    summary = []
     for vendor, items in by_vendor.items():
-        items.sort(
-            key=lambda r: (
-                not critical(r),
-                not r["kev"],
-                -(level(r) or 0),
-                -r["published_at"].timestamp(),
-            )
-        )
         crit = sum(critical(r) for r in items)
         summary.append((vendor, crit, sum(r["kev"] for r in items), len(items) - crit))
-        alerts = [
-            {
-                "label": report_label(r),
-                "critical": critical(r),
-                "cves": ", ".join(r["cves"]),
-                "title": col.short_title(r["title"], 200),
-                "published": when(r["published"] or r["published_at"]),
-                "url": r["url"],
-            }
-            for r in items[:WEEKLY_TOP]
-        ]
-        sections.append((vendor, alerts))
     summary.sort(key=lambda s: (-s[1], -s[2], -s[3], s[0]))
-    order = {s[0]: i for i, s in enumerate(summary)}
-    sections.sort(key=lambda s: order[s[0]])
-    period = f"{when(since)} - {when(until)}"
-    data = report.pdf("Telco Vendor Watch - weekly report", period, summary, sections)
+    data = report.pdf(
+        {
+            "title": "Telco Vendor Watch weekly report",
+            "period": f"{when(since)} - {when(until)}",
+            "generated": when(datetime.now(UTC)),
+            "figures": figures,
+            "summary": summary,
+            "top": [(r["vendor"], report_alert(r)) for r in alerts[:WEEKLY_HEADLINES]],
+            "sections": [
+                (v, [report_alert(r) for r in by_vendor[v][:WEEKLY_TOP]])
+                for v, *_ in summary
+            ],
+        }
+    )
     return f"telco-watch-weekly-{until.astimezone(PARIS):%Y-%m-%d}.pdf", data
 
 
 async def send_report(bot, chat_id, doc, since):
     if doc is None:
         return await send(
-            bot, chat_id, f"No critical or high alert since {when(since)}."
+            bot,
+            chat_id,
+            f"No advisory published since {when(since)}: no weekly report.",
         )
     name, data = doc
     try:
