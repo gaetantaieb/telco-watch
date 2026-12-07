@@ -9,6 +9,7 @@ import secrets
 import sys
 import time
 from datetime import UTC, datetime, timedelta
+from datetime import time as day_time
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -34,6 +35,7 @@ from telegram.ext import (
 import collectors as col
 import db
 import onboard
+import report
 from llm import ask as llm_ask
 
 
@@ -66,6 +68,9 @@ PENDING = {}  # /addvendor proposals waiting for an admin's approval
 LAST_ASK = {}  # user id -> time of last /ask
 NVD_RETRY = 30  # seconds before NVD is asked again after a server error or timeout
 WARN_AFTER = 3  # failed cycles in a row before admins hear about a source
+WEEKLY_AT = day_time(17, 0, tzinfo=PARIS)  # the weekly report: Fridays at 17:00
+FRIDAY = 5  # job queue days: 0 is Sunday
+WEEKLY_TOP = 10  # alerts per vendor in the weekly report
 
 
 def http():
@@ -285,6 +290,10 @@ def admin_ids():
     return ADMINS | {r["chat_id"] for r in promoted_admins()}
 
 
+def set_weekly(uid, on):
+    db.q("UPDATE users SET weekly = %s WHERE chat_id = %s", (on, uid))
+
+
 def set_min_cvss(uid, score):
     db.q("UPDATE users SET min_cvss = %s WHERE chat_id = %s", (score, uid))
 
@@ -422,6 +431,102 @@ def count_failures(names, failed):
     return warn, back
 
 
+# ---------- the weekly report ----------
+def critical(it):
+    return it["kev"] or (level(it) or 0) >= LEVELS["critical"]
+
+
+def weekly_items(since):
+    """High and above published since `since`; a CVE reported by several sources once."""
+    rows = db.q("SELECT * FROM items WHERE published_at >= %s", (since,))
+    kept = {}
+    for r in rows:
+        if not r["kev"] and (level(r) or 0) < LEVELS["high"]:
+            continue
+        key = (r["vendor"], tuple(sorted(r["cves"])) or r["key"])
+        best = kept.get(key)
+        if best is None or (r["kev"], level(r) or 0) > (best["kev"], level(best) or 0):
+            kept[key] = dict(r)
+        if best is not None:  # keep the KEV flag and the best score of both
+            kept[key]["kev"] = r["kev"] or best["kev"]
+            scores = [x for x in (r["cvss"], best["cvss"]) if x is not None]
+            kept[key]["cvss"] = max(scores) if scores else None
+    return list(kept.values())
+
+
+def report_label(it):
+    name = "CRITICAL" if critical(it) else "HIGH"
+    return name + (" · KEV" if it["kev"] else "") + score_text(it)
+
+
+def weekly_report(since, until):
+    """The week's report as (file name, PDF bytes), or None when nothing reached high."""
+    by_vendor = {}
+    for it in weekly_items(since):
+        by_vendor.setdefault(it["vendor"], []).append(it)
+    if not by_vendor:
+        return None
+    summary, sections = [], []
+    for vendor, items in by_vendor.items():
+        items.sort(
+            key=lambda r: (
+                not critical(r),
+                not r["kev"],
+                -(level(r) or 0),
+                -r["published_at"].timestamp(),
+            )
+        )
+        crit = sum(critical(r) for r in items)
+        summary.append((vendor, crit, sum(r["kev"] for r in items), len(items) - crit))
+        alerts = [
+            {
+                "label": report_label(r),
+                "critical": critical(r),
+                "cves": ", ".join(r["cves"]),
+                "title": col.short_title(r["title"], 200),
+                "published": when(r["published"] or r["published_at"]),
+                "url": r["url"],
+            }
+            for r in items[:WEEKLY_TOP]
+        ]
+        sections.append((vendor, alerts))
+    summary.sort(key=lambda s: (-s[1], -s[2], -s[3], s[0]))
+    order = {s[0]: i for i, s in enumerate(summary)}
+    sections.sort(key=lambda s: order[s[0]])
+    period = f"{when(since)} - {when(until)}"
+    data = report.pdf("Telco Vendor Watch - weekly report", period, summary, sections)
+    return f"telco-watch-weekly-{until.astimezone(PARIS):%Y-%m-%d}.pdf", data
+
+
+async def send_report(bot, chat_id, doc, since):
+    if doc is None:
+        return await send(
+            bot, chat_id, f"No critical or high alert since {when(since)}."
+        )
+    name, data = doc
+    try:
+        await bot.send_document(
+            chat_id,
+            document=data,
+            filename=name,
+            caption="Weekly report: the most critical alerts by vendor.",
+        )
+        return True
+    except TelegramError as ex:
+        log.warning("could not send to %s: %s", chat_id, ex)
+        return False
+
+
+async def weekly(context: ContextTypes.DEFAULT_TYPE):
+    until = datetime.now(UTC)
+    since = until - timedelta(days=7)
+    doc = weekly_report(since, until)
+    users = [u for u in active_users() if u.get("weekly", True)]
+    for user in users:
+        await send_report(context.bot, user["chat_id"], doc, since)
+    log.info("weekly report sent to %d users", len(users))
+
+
 # ---------- commands ----------
 def admin_only(fn):
     async def wrapper(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -463,7 +568,8 @@ HELP = (
     "/vendors: monitored vendors\n"
     "/ask <question>: ask about the stored alerts\n"
     "/severity <critical|high|medium|low>: minimum severity of your alerts\n"
-    "/mute <vendor> · /unmute <vendor>: stop or resume a vendor's alerts"
+    "/mute <vendor> · /unmute <vendor>: stop or resume a vendor's alerts\n"
+    "/weekly: this week's PDF report now · /weekly on|off: get it every Friday or not"
 )
 ADMIN_HELP = (
     "\n\nAdmin: /checknow /addvendor /removevendor\n"
@@ -812,6 +918,21 @@ async def unmute(u: Update, c: ContextTypes.DEFAULT_TYPE):
     await mute_toggle(u, c, False)
 
 
+@members_only
+async def weekly_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    arg = (c.args or [""])[0].lower()
+    if arg in ("on", "off"):
+        set_weekly(u.effective_user.id, arg == "on")
+        return await u.message.reply_text(
+            "You'll get the weekly report every Friday at 17:00."
+            if arg == "on"
+            else "Weekly report stopped; /weekly on to get it again."
+        )
+    until = datetime.now(UTC)
+    since = until - timedelta(days=7)
+    await send_report(c.bot, u.effective_user.id, weekly_report(since, until), since)
+
+
 @admin_only
 async def users_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
     rows = db.q("SELECT chat_id, name, status, role FROM users ORDER BY status, name")
@@ -904,6 +1025,7 @@ COMMANDS = {
     "severity": severity_cmd,
     "mute": mute,
     "unmute": unmute,
+    "weekly": weekly_cmd,
     "users": users_cmd,
     "adduser": adduser,
     "removeuser": removeuser,
@@ -923,6 +1045,7 @@ MENU = [
     ("severity", "Minimum severity of your alerts"),
     ("mute", "Stop alerts for a vendor"),
     ("unmute", "Resume alerts for a vendor"),
+    ("weekly", "Weekly PDF report: /weekly now, or /weekly on|off"),
 ]
 ADMIN_MENU = MENU + [
     ("checknow", "Run a collection cycle now"),
@@ -995,6 +1118,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(add|cancel|uok|uno):"))
     app.add_error_handler(on_error)
     app.job_queue.run_repeating(cycle, interval=3600, first=10)  # hourly
+    app.job_queue.run_daily(weekly, time=WEEKLY_AT, days=(FRIDAY,))
     app.run_polling(drop_pending_updates=True)
 
 

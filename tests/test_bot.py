@@ -480,6 +480,9 @@ class FakeBot:
     async def send_message(self, chat, text, **kw):
         self.sent.append((chat, text))
 
+    async def send_document(self, chat, document, filename, caption):
+        self.sent.append((chat, filename, document))
+
     async def set_my_commands(self, commands, scope=None):
         self.menus[scope and scope.chat_id] = [c.command for c in commands]
 
@@ -773,6 +776,7 @@ class FakeUsers:
             "promoted_admins",
             "set_min_cvss",
             "set_muted",
+            "set_weekly",
             "find_vendor",
         ):
             monkeypatch.setattr(bot, name, getattr(self, name))
@@ -819,6 +823,9 @@ class FakeUsers:
     def set_muted(self, uid, vendor, muted):
         rest = [v for v in self.rows[uid]["muted"] if v != vendor]
         self.rows[uid]["muted"] = rest + [vendor] if muted else rest
+
+    def set_weekly(self, uid, on):
+        self.rows[uid]["weekly"] = on
 
     def find_vendor(self, name):
         return {"name": "Cisco"} if name.lower() == "cisco" else None
@@ -1670,3 +1677,138 @@ def test_fetch_nvd_skips_a_vendor_whose_query_is_rejected(monkeypatch, caplog):
     down = mock_client(lambda r: httpx.Response(503))
     with pytest.raises(httpx.HTTPStatusError):  # a server error still fails NVD
         run(collectors.fetch_nvd(down, vendors[1:], since))
+
+
+# ---------- the weekly report (issue #31) ----------
+NOW = datetime(2026, 12, 4, 16, 0, tzinfo=UTC)  # a Friday, 17:00 in Paris
+
+
+def week_row(**kw):
+    """A stored item as SELECT * returns it."""
+    base = item(**kw)
+    base.setdefault("key", base["id"])
+    base.setdefault("rating", None)
+    base.setdefault("published_at", NOW - timedelta(days=1))
+    base.setdefault("seen_at", NOW)
+    return base
+
+
+def week(monkeypatch, rows):
+    seen = []
+
+    def q(sql, params=(), one=False):
+        seen.append(params)
+        return rows
+
+    monkeypatch.setattr(bot.db, "q", q)
+    return seen
+
+
+def test_weekly_items_keep_high_and_above_once_per_cve(monkeypatch):
+    rows = [
+        week_row(id="sa", cvss=10.0, cves=["CVE-2026-1"]),
+        week_row(id="KEV-CVE-2026-1", kev=True, cves=["CVE-2026-1"]),
+        week_row(id="nvd", cvss=7.5, cves=["CVE-2026-2"]),
+        week_row(id="psirt", rating="high"),
+        week_row(id="medium", cvss=5.0),
+        week_row(id="unscored"),
+        week_row(id="other", vendor="Nokia", cvss=9.8, cves=["CVE-2026-1"]),
+    ]
+    seen = week(monkeypatch, rows)
+    since = NOW - timedelta(days=7)
+    out = {(r["vendor"], r["key"]): r for r in bot.weekly_items(since)}
+    assert seen == [(since,)]  # published in the period, from SQL
+    # The KEV entry and the advisory for CVE-2026-1 are one line, with both facts.
+    merged = out[("Cisco", "KEV-CVE-2026-1")]
+    assert merged["kev"] and merged["cvss"] == 10.0
+    assert set(out) == {
+        ("Cisco", "KEV-CVE-2026-1"),
+        ("Cisco", "nvd"),
+        ("Cisco", "psirt"),
+        ("Nokia", "other"),  # the same CVE under another vendor is that vendor's
+    }
+
+
+def test_weekly_report_summary_order_and_top_ten(monkeypatch):
+    rows = [week_row(id=f"h{i}", cvss=7.0 + i / 10) for i in range(12)]
+    rows += [
+        week_row(id="k", kev=True, cves=["CVE-2026-9"]),
+        week_row(id="m1", vendor="Microsoft", cvss=9.8),
+        week_row(id="m2", vendor="Microsoft", cvss=9.1),
+        week_row(id="n", vendor="Nokia", cvss=8.0),
+    ]
+    week(monkeypatch, rows)
+    captured = {}
+
+    def fake_pdf(title, period, summary, sections):
+        captured.update(period=period, summary=summary, sections=sections)
+        return b"%PDF"
+
+    monkeypatch.setattr(bot.report, "pdf", fake_pdf)
+    name, data = bot.weekly_report(NOW - timedelta(days=7), NOW)
+    assert name == "telco-watch-weekly-2026-12-04.pdf" and data == b"%PDF"
+    assert captured["period"] == "27-11-2026 17:00 CET - 04-12-2026 17:00 CET"
+    # Most criticals first, then KEV, then highs.
+    assert captured["summary"] == [
+        ("Microsoft", 2, 0, 0),
+        ("Cisco", 1, 1, 12),
+        ("Nokia", 0, 0, 1),
+    ]
+    vendors = [v for v, _ in captured["sections"]]
+    assert vendors == ["Microsoft", "Cisco", "Nokia"]
+    cisco = captured["sections"][1][1]
+    assert len(cisco) == 10  # at most 10 alerts per vendor
+    assert cisco[0]["label"] == "CRITICAL · KEV" and cisco[0]["critical"]
+    assert cisco[1]["label"] == "HIGH · CVSS 8.1"  # then the highest scores
+
+
+def test_weekly_report_is_a_pdf_even_with_non_latin_text(monkeypatch):
+    week(
+        monkeypatch,
+        [week_row(id="z", vendor="ZTE", cvss=9.8, title="中兴 router flaw — remote…")],
+    )
+    name, data = bot.weekly_report(NOW - timedelta(days=7), NOW)
+    assert data.startswith(b"%PDF") and name.endswith(".pdf")
+    assert bot.report.latin("a — b… 中") == "a - b... ?"
+
+
+def test_an_empty_week_sends_a_short_message(monkeypatch):
+    week(monkeypatch, [week_row(id="m", cvss=4.0)])
+    assert bot.weekly_report(NOW - timedelta(days=7), NOW) is None
+    fake_bot = FakeBot()
+    run(bot.send_report(fake_bot, 1, None, NOW - timedelta(days=7)))
+    assert fake_bot.sent == [
+        (1, "No critical or high alert since 27-11-2026 17:00 CET.")
+    ]
+
+
+def test_weekly_job_skips_users_who_opted_out(monkeypatch):
+    monkeypatch.setattr(bot, "weekly_report", lambda since, until: ("w.pdf", b"%PDF"))
+    users = [
+        user(chat_id=1),
+        user(chat_id=2, weekly=False),
+        user(chat_id=3, weekly=True),
+    ]
+    monkeypatch.setattr(bot, "active_users", lambda: users)
+    fake_bot = FakeBot()
+    run(bot.weekly(SimpleNamespace(bot=fake_bot)))
+    assert fake_bot.sent == [(1, "w.pdf", b"%PDF"), (3, "w.pdf", b"%PDF")]
+
+
+def test_weekly_command_sends_now_or_switches_it(monkeypatch):
+    users = FakeUsers(monkeypatch, user(chat_id=7))
+    monkeypatch.setattr(bot, "weekly_report", lambda since, until: ("w.pdf", b"%PDF"))
+    c = ctx()
+    run(bot.weekly_cmd(update(7), c))
+    assert c.bot.sent == [(7, "w.pdf", b"%PDF")]
+    u = update(7)
+    run(bot.weekly_cmd(u, ctx(["off"])))
+    assert users.rows[7]["weekly"] is False and "stopped" in u.message.replies[0]
+    run(bot.weekly_cmd(update(7), ctx(["ON"])))
+    assert users.rows[7]["weekly"] is True
+
+
+def test_weekly_report_is_scheduled_on_fridays_at_17_paris():
+    assert bot.WEEKLY_AT.hour == 17 and bot.WEEKLY_AT.tzinfo is bot.PARIS
+    assert bot.FRIDAY == 5  # python-telegram-bot: 0 is Sunday
+    assert "weekly" in bot.COMMANDS and "weekly" in {n for n, _ in bot.MENU}
